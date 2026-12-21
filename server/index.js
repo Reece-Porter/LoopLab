@@ -102,20 +102,9 @@ if (!authConfigured) {
   console.warn('[looplab] SUPABASE_* env vars not set — /api/* will return 503 until configured.')
 }
 
-// Per-user fixed-window rate limit (in-memory; single Render instance).
-// Generous enough for a big playlist download, tight enough to stop abuse.
-const RATE_MAX_PER_HOUR = Number(process.env.RATE_MAX_PER_HOUR || 400)
-const rlBuckets = new Map() // userId -> { windowStart, count }
-function rateLimited(userId) {
-  const now = Date.now()
-  const b = rlBuckets.get(userId)
-  if (!b || now - b.windowStart > 3600_000) {
-    rlBuckets.set(userId, { windowStart: now, count: 1 })
-    return false
-  }
-  b.count += 1
-  return b.count > RATE_MAX_PER_HOUR
-}
+// NOTE: there is deliberately NO rate limiting. The per-user limiter that used
+// to live here was removed when downloads were opened up — it keyed off a
+// signed-in user id, and there is no longer one. Nothing throttles /api/*.
 
 // Service-role headers — server-only, bypass RLS. Never sent to the client.
 const svc = () => ({ apikey: SUPABASE_SERVICE_ROLE_KEY, Authorization: `Bearer ${SUPABASE_SERVICE_ROLE_KEY}` })
@@ -156,27 +145,25 @@ async function downloadsGloballyEnabled() {
   }
 }
 
-async function requireDownloadAccess(req, res, next) {
-  if (!authConfigured) return res.status(503).json({ error: 'The downloader is not configured on the server yet.' })
-  const token = bearer(req)
-  if (!token) return res.status(401).json({ error: 'Sign in to use the downloader.' })
+// Downloads are OPEN — no sign-in, no per-account permission, no rate limit.
+// The global kill switch is the only remaining gate, so there is still one
+// off-button (set app_settings.downloads_enabled = false to shut it all off).
+//
+// Be aware of what this means: anyone who knows this service's URL can use the
+// downloader AND /api/isolate, and nothing caps how often. /api/isolate runs
+// minute-long CPU jobs behind a single-job lock, so one caller can monopolise
+// it. Accounts still exist for the gallery, publishing and admin — they are
+// just not required here any more.
+async function requireDownloadsEnabled(req, res, next) {
   try {
-    const user = await getUserFromToken(token)
-    if (!user) return res.status(401).json({ error: 'Your session has expired — sign in again.' })
-    if (!(await downloadsGloballyEnabled())) return res.status(503).json({ error: 'Downloads are temporarily disabled.' })
-    if (rateLimited(user.id)) {
-      res.setHeader('Retry-After', '3600')
-      return res.status(429).json({ error: 'Download rate limit reached — please try again later.' })
+    if (!(await downloadsGloballyEnabled())) {
+      return res.status(503).json({ error: 'Downloads are temporarily disabled.' })
     }
-    const profile = await getProfile(user.id)
-    if (!profile || (profile.can_download !== true && profile.role !== 'admin')) {
-      return res.status(403).json({ error: 'Download access is not enabled on your account.' })
-    }
-    req.userId = user.id
-    next()
   } catch {
-    return res.status(502).json({ error: 'Could not verify access — please try again.' })
+    // Treat an unreachable settings table as "enabled" rather than locking
+    // everyone out — the switch is a convenience, not a security boundary.
   }
+  next()
 }
 
 async function requireAdmin(req, res, next) {
@@ -229,7 +216,7 @@ app.get('/api/admin/users', requireAdmin, async (_req, res) => {
 })
 
 // Gate everything else under /api/* (leaves "/" and "/health" open for the wake check).
-app.use('/api', requireDownloadAccess)
+app.use('/api', requireDownloadsEnabled)
 
 // Returns track title/duration without downloading the whole thing.
 app.get('/api/info', (req, res) => {
@@ -418,7 +405,7 @@ app.get('/api/fetch', (req, res) => {
 // this is an ASYNC job: POST the audio → get a jobId, poll the status, then GET
 // the result. Only ONE separation runs at a time (a 2 GB box can't do more), so
 // a second request while busy gets a 429. Jobs (and their temp files) are
-// cleaned up after 20 minutes. Gated by requireDownloadAccess like every /api/*.
+// cleaned up after 20 minutes. Open like every /api/* — no sign-in required.
 // ─────────────────────────────────────────────────────────────────────────────
 const ISO_DIR = join(tmpdir(), 'looplab-isolate')
 const upload = multer({ dest: join(ISO_DIR, 'uploads'), limits: { fileSize: 80 * 1024 * 1024 } })

@@ -17,10 +17,15 @@ export async function backendFetch(url, opts = {}) {
 
 // Human-readable copy for a gated backend response. Returns null for statuses
 // that aren't an access problem (so callers fall through to their own handling).
+//
+// Downloads are open now — no sign-in and no rate limit — so 401/403/429 can no
+// longer come from the download endpoints. They are kept only for the admin API,
+// which is still account-gated. A 503 means the global kill switch is off, which
+// is the only remaining gate.
 export function accessMessage(status) {
-  if (status === 401) return "Sign in to use the downloader — it's invite-only while in early access."
-  if (status === 403) return "You're signed in, but the downloader isn't switched on for your account yet. Request access and I'll enable it."
-  if (status === 429) return 'You have hit the download rate limit — please try again in a little while.'
-  if (status === 503) return 'The downloader is not configured on the server yet.'
+  if (status === 401) return 'Sign in to use this — your session may have expired.'
+  if (status === 403) return "That's not enabled on your account."
+  if (status === 429) return 'Too many requests — please try again in a little while.'
+  if (status === 503) return 'Downloads are switched off on the server right now.'
   return null
 }
